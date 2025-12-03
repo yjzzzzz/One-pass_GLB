@@ -1,0 +1,130 @@
+import numpy as np
+import json
+from tqdm import tqdm
+import os
+from copy import deepcopy
+from glbexp.utils.utils import dsigmoid, sigmoid
+
+class GLMBandit:
+    def __init__(self, name=None, config=None, load=None):
+        if load is None:
+            self.name = name
+            self.seed = config['seed']
+            self.rng = np.random.default_rng(config['seed'])
+            self.model = config['model']
+            if self.model == 'Logistic':
+                self.R = 1
+            elif self.model == 'Poisson':
+                self.R = 100
+            else:
+                self.R = 5
+            self.L = config['num_arms']
+            self.d = config['theta_dim']
+            self.S = config['theta_norm']
+            self.full_norm = config.get('full_norm', False)
+            self.theta = self.create_parameter()
+            self.M = 1.0
+            self.T = config['horizon_length']
+            self.num_context = self.T
+            self.arms = [self.create_arms() for _ in range(self.T)]
+            self.kappa = self.calculate_kappa()
+            self.t = 0
+            self.best_arm, self.max_reward = self.get_best_arm()
+        else:
+            with open(load, 'r') as f:
+                data = json.load(f)
+                for i in range(data['num_context']):
+                    data['arms'][i] = [np.array(a) for a in data['arms'][i]]
+                data['theta'] = np.array(data['theta'])
+                self.__dict__ = deepcopy(data)
+                self.rng = np.random.default_rng(self.seed)
+
+    def create_parameter(self):
+        theta_proxy = self.rng.uniform(-1, 1, size=self.d)
+        if self.full_norm:
+            theta = self.S * theta_proxy / np.linalg.norm(theta_proxy)
+        else:
+            theta = self.S * self.rng.uniform(0, 1) * theta_proxy / np.linalg.norm(theta_proxy)
+        return theta
+
+    def create_arms(self):
+        arms = []
+        i = 0
+        while(i < self.L):
+            x_proxy = self.rng.normal(0.0, 1.0, size=(self.d,))
+            norm = np.linalg.norm(x_proxy)
+            r = self.rng.uniform(0.0, 1.0) ** (1.0 / self.d)
+            x_i = x_proxy * r / norm
+            arms.append(x_i)
+            i += 1
+        return arms
+
+    def calculate_kappa(self):
+        min_mu_dot = np.inf
+        print('Calculating kappa...')
+        for arm_set in tqdm(self.arms):
+            X_mat = np.array(arm_set)
+            dotp = np.dot(X_mat, self.theta)
+            if self.model == 'Logistic':
+                mu_dot = dsigmoid(dotp)
+            elif self.model == 'Poisson':
+                mu_dot = np.exp(dotp)
+            min_mu_dot = min_mu_dot if np.min(mu_dot) > min_mu_dot else np.min(mu_dot)
+        return 1.0 / min_mu_dot
+
+    def get_best_arm(self):
+        max_reward = [-np.inf for _ in range(self.num_context)]
+        best_arm = [-1 for _ in range(self.num_context)]
+        for j in range(self.num_context):
+            for i in range(self.L):
+                if self.model == 'Logistic':
+                    reward = sigmoid(np.dot(self.theta, self.arms[j][i]))
+                elif self.model == 'Poisson':
+                    reward = np.exp(np.dot(self.theta, self.arms[j][i]))
+                if reward > max_reward[j]:
+                    best_arm[j] = i
+                    max_reward[j] = reward
+        return best_arm, max_reward
+
+    def get_first_action_set(self):
+        return self.arms[0]
+
+    def get_max_reward(self):
+        return self.max_reward[self.t]
+
+    def step(self, action):
+        try:
+            dot_products = [np.dot(self.theta, self.arms[self.t][a]) for a in action]
+        except:
+            print(action)
+            print(self.arms[self.t])
+            self.t += 1
+            return [0], [1], self.arms[self.t % self.T]
+
+        if self.model == 'Logistic':
+            rewards = [sigmoid(dot_product) for dot_product in dot_products]
+            try:
+                noisy_rewards = [float(self.rng.binomial(1, reward)) for reward in rewards]
+            except:
+                print(rewards)
+                rewards = np.where(rewards > 0, rewards, 0).tolist()
+                noisy_rewards = [float(self.rng.binomial(1, reward)) for reward in rewards]
+            regrets = [self.max_reward[self.t] - reward for reward in rewards]
+        elif self.model == 'Poisson':
+            rewards = [np.exp(dot_product) for dot_product in dot_products]
+            noisy_rewards = [self.rng.poisson(reward) for reward in rewards]
+            regrets = [self.max_reward[self.t] - reward for reward in rewards]
+
+        self.t += 1
+        return noisy_rewards, regrets, self.arms[self.t % self.T]
+
+    def reset(self):
+        self.t = 0
+
+    def save_metadata(self, folder):
+        dict_copy = deepcopy(self.__dict__)
+        dict_copy['arms'] = [[a.tolist() for a in arm_set] for arm_set in dict_copy['arms']]
+        dict_copy['theta'] = dict_copy['theta'].tolist()
+        del dict_copy['rng']
+        with open(os.path.join(folder, 'Env_Metadata.json'), 'w+') as f:
+            json.dump(dict_copy, f, indent=4)
